@@ -2631,6 +2631,10 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     return { visCount, maxWgX };
   }
 
+  getDepthView(): GPUTextureView | undefined {
+    return this.targets?.depthView;
+  }
+
   renderFrame(
     encoder: GPUCommandEncoder,
     camera: OrbitCamera,

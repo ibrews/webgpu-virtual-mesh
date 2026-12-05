@@ -13,3 +13,5 @@ bench/results/*.png
 *.log
 __pycache__/
 *.pyc
+
+/dist-canyon/
