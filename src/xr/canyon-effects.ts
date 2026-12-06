@@ -1,6 +1,6 @@
 import { mat4Multiply } from '../engine/math.ts';
 
-export function createAntialias(device: GPUDevice, format: GPUTextureFormat, sampler: GPUSampler) {
+export function createAntialias(device: GPUDevice, format: GPUTextureFormat, sampler: GPUSampler, strong: boolean) {
   const shader = device.createShaderModule({ label: 'Canyon FXAA', code: `
     struct Vertex { @builtin(position) position: vec4f, @location(0) uv: vec2f }
     @vertex fn vertex(@builtin(vertex_index) index: u32) -> Vertex {
@@ -22,11 +22,11 @@ export function createAntialias(device: GPUDevice, format: GPUTextureFormat, sam
       let se = luma(rgb(uv + step));
       let lo = min(m, min(min(nw, ne), min(sw, se)));
       let hi = max(m, max(max(nw, ne), max(sw, se)));
-      if (hi - lo < max(0.045, hi * 0.14)) { return vec4f(center, 1.0); }
+      if (hi - lo < max(${strong ? '0.023, hi * 0.085' : '0.045, hi * 0.14'})) { return vec4f(center, 1.0); }
       let gradient = vec2f(sw + se - nw - ne, nw + sw - ne - se);
       let reduce = max((nw + ne + sw + se) * 0.03125, 0.0078125);
       let dir = clamp(gradient / (min(abs(gradient.x), abs(gradient.y)) + reduce),
-        vec2f(-6.0), vec2f(6.0)) * step;
+        vec2f(-${strong ? '8.0' : '6.0'}), vec2f(${strong ? '8.0' : '6.0'})) * step;
       let a = 0.5 * (rgb(uv - dir / 6.0) + rgb(uv + dir / 6.0));
       let b = 0.5 * a + 0.25 * (rgb(uv - dir * 0.5) + rgb(uv + dir * 0.5));
       let lum = luma(b);

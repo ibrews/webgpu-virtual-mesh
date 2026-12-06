@@ -11,6 +11,7 @@ import { createAntialias, createNavigationGuides, type GuideLine } from './canyo
 const base = 'https://webgpu-virtual-mesh.neuralcolumn.com/static-assets';
 const eyeWidthLimit = 1536;
 const layerScaleFactor = 0.35;
+export const explorerNear = 0.02;
 const world = buildSanctumOfTheSunCanyonScene();
 const settings: EngineSettings = {
   errorThresholdPx: 1, memoryBudgetMB: 56, visMode: 0,
@@ -88,7 +89,7 @@ class EyeCamera extends OrbitCamera {
     this.projMatrix.set(view.projectionMatrix);
     this.projMatrix[14] *= scale;
     if (explore) {
-      this.near = 0.05 * scale;
+      this.near = explorerNear * scale;
       this.far = 360 * scale;
     }
     mat4Multiply(this.viewProjMatrix, this.projMatrix, this.viewMatrix);
@@ -101,7 +102,7 @@ class EyeCamera extends OrbitCamera {
 }
 
 export async function createCanyonRenderer(
-  device: GPUDevice, outputFormat: GPUTextureFormat, depthFormat: GPUTextureFormat, bookmarkId: string, options?: { antialias: boolean },
+  device: GPUDevice, outputFormat: GPUTextureFormat, depthFormat: GPUTextureFormat, bookmarkId: string, options?: { antialias: 'off' | 'standard' | 'strong'; eyeWidthLimit: number },
 ) {
   setStaticBasePath(base);
   const scene = new VirtualMeshSceneRenderer(device, world);
@@ -160,7 +161,8 @@ export async function createCanyonRenderer(
     depthStencil: { format: depthFormat, depthWriteEnabled: true, depthCompare: 'always' },
   });
   const sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
-  const antialias = options?.antialias ? createAntialias(device, sourceFormat, sampler) : undefined;
+  const antialias = options && options.antialias !== 'off'
+    ? createAntialias(device, sourceFormat, sampler, options.antialias === 'strong') : undefined;
   const guides = options ? createNavigationGuides(device, outputFormat, depthFormat) : undefined;
   const cameras = [new EyeCamera(), new EyeCamera()];
   let trackingFromWorld: Float32Array | undefined;
@@ -187,7 +189,7 @@ export async function createCanyonRenderer(
     drawEye(index: number, head: RigidPose, view: CameraView, outColor: GPUTextureView, outDepth: GPUTextureView,
       viewport: Viewport, dt: number, time: number) {
       trackingFromWorld ??= makeTrackingFromWorld(head, bookmark);
-      const width = Math.min(eyeWidthLimit, viewport.width);
+      const width = Math.min(options?.eyeWidthLimit ?? eyeWidthLimit, viewport.width);
       const height = Math.max(1, Math.round(viewport.height * width / viewport.width));
       internalViewports[index] = { width, height };
       if (source?.width !== width || source?.height !== height) {
