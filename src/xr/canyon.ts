@@ -6,6 +6,7 @@ import type { SceneCameraBookmark } from '../engine/scene-types.ts';
 import { extractFrustumPlanesWebGPU, mat4Invert, mat4Multiply, OrbitCamera } from '../engine/math.ts';
 import { HdrPostProcessor } from '../engine/postprocess.ts';
 import type { EngineSettings } from '../engine/renderer.ts';
+import { createAntialias, createNavigationGuides, type GuideLine } from './canyon-effects.ts';
 
 const base = 'https://webgpu-virtual-mesh.neuralcolumn.com/static-assets';
 const eyeWidthLimit = 1536;
@@ -30,7 +31,22 @@ interface RigidPose {
   inverse: { matrix: Float32Array };
 }
 interface CameraView { transform: RigidPose; projectionMatrix: Float32Array }
+interface Rig { pos: number[]; yaw: number; scale: number }
 interface Viewport { x: number; y: number; width: number; height: number }
+
+export function canyonSpawn(bookmarkId: string) {
+  const { eye, target } = world.bookmarks.find(({ id }) => id === bookmarkId) ?? world.bookmarks[0];
+  const start = bookmarkId === 'canyon_gate' ? [eye[0], world.floorY + 1.65, eye[2]] : eye;
+  return { eye: start, yaw: Math.atan2(eye[0] - target[0], eye[2] - target[2]) };
+}
+
+function setTrackingFromWorld(matrix: Float32Array, { pos, yaw, scale }: Rig) {
+  const c = Math.cos(yaw) / scale, s = Math.sin(yaw) / scale;
+  matrix.set([
+    c, 0, s, 0, 0, 1 / scale, 0, 0, -s, 0, c, 0,
+    -c * pos[0] + s * pos[2], -pos[1] / scale, -s * pos[0] - c * pos[2], 1,
+  ]);
+}
 
 function makeTrackingFromWorld(initialHead: RigidPose, bookmark: SceneCameraBookmark) {
   const { matrix } = initialHead;
@@ -49,7 +65,7 @@ class EyeCamera extends OrbitCamera {
   private readonly worldFromEye = new Float32Array(16);
   private moved = true;
 
-  setView(view: CameraView, trackingFromWorld: Float32Array) {
+  setView(view: CameraView, trackingFromWorld: Float32Array, scale: number, explore: boolean) {
     const previousX = this.eyePos[0];
     const previousY = this.eyePos[1];
     const previousZ = this.eyePos[2];
@@ -57,6 +73,11 @@ class EyeCamera extends OrbitCamera {
     const previousForwardY = this.worldFromEye[9];
     const previousForwardZ = this.worldFromEye[10];
     mat4Multiply(this.viewMatrix, view.transform.inverse.matrix, trackingFromWorld);
+    // Use world units for renderer lighting, culling and LOD, while retaining
+    // the XR projection's tracking-space depth after uniform rig scaling.
+    if (scale !== 1) {
+      for (const i of [0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14]) this.viewMatrix[i] *= scale;
+    }
     const m = mat4Invert(this.worldFromEye, this.viewMatrix);
     for (let axis = 0; axis < 3; axis++) {
       this.eyePos[axis] = m[12 + axis];
@@ -65,6 +86,11 @@ class EyeCamera extends OrbitCamera {
     this.moved = Math.hypot(m[12] - previousX, m[13] - previousY, m[14] - previousZ) > 0.002 ||
       Math.hypot(m[8] - previousForwardX, m[9] - previousForwardY, m[10] - previousForwardZ) > 0.002;
     this.projMatrix.set(view.projectionMatrix);
+    this.projMatrix[14] *= scale;
+    if (explore) {
+      this.near = 0.05 * scale;
+      this.far = 360 * scale;
+    }
     mat4Multiply(this.viewProjMatrix, this.projMatrix, this.viewMatrix);
     mat4Invert(this.invViewProjMatrix, this.viewProjMatrix);
     extractFrustumPlanesWebGPU(this.frustumPlanes, this.viewProjMatrix);
@@ -75,7 +101,7 @@ class EyeCamera extends OrbitCamera {
 }
 
 export async function createCanyonRenderer(
-  device: GPUDevice, outputFormat: GPUTextureFormat, depthFormat: GPUTextureFormat, bookmarkId: string,
+  device: GPUDevice, outputFormat: GPUTextureFormat, depthFormat: GPUTextureFormat, bookmarkId: string, options?: { antialias: boolean },
 ) {
   setStaticBasePath(base);
   const scene = new VirtualMeshSceneRenderer(device, world);
@@ -134,8 +160,15 @@ export async function createCanyonRenderer(
     depthStencil: { format: depthFormat, depthWriteEnabled: true, depthCompare: 'always' },
   });
   const sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
+  const antialias = options?.antialias ? createAntialias(device, sourceFormat, sampler) : undefined;
+  const guides = options ? createNavigationGuides(device, outputFormat, depthFormat) : undefined;
   const cameras = [new EyeCamera(), new EyeCamera()];
   let trackingFromWorld: Float32Array | undefined;
+  let scale = 1;
+  let guideLines: GuideLine[] = [];
+  let smoothed: GPUTexture | undefined;
+  let smoothedView: GPUTextureView | undefined;
+  let antialiasInput: GPUBindGroup | undefined;
   let source: GPUTexture | undefined;
   let colorView: GPUTextureView;
   let depthView: GPUTextureView | undefined;
@@ -145,6 +178,12 @@ export async function createCanyonRenderer(
   return {
     internalViewports,
     getSceneStats,
+    setNavigation(rig: Rig, lines: GuideLine[]) {
+      scale = rig.scale;
+      guideLines = lines;
+      trackingFromWorld ??= new Float32Array(16);
+      setTrackingFromWorld(trackingFromWorld, rig);
+    },
     drawEye(index: number, head: RigidPose, view: CameraView, outColor: GPUTextureView, outDepth: GPUTextureView,
       viewport: Viewport, dt: number, time: number) {
       trackingFromWorld ??= makeTrackingFromWorld(head, bookmark);
@@ -159,20 +198,30 @@ export async function createCanyonRenderer(
           usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
         });
         colorView = source.createView();
+        if (antialias) {
+          smoothed?.destroy();
+          smoothed = device.createTexture({
+            label: 'Canyon antialiased eye color', size: [width, height], format: sourceFormat,
+            usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+          });
+          smoothedView = smoothed.createView();
+          antialiasInput = antialias.bind(colorView);
+        }
         depthView = undefined;
       }
       const camera = cameras[index];
-      camera.setView(view, trackingFromWorld);
+      camera.setView(view, trackingFromWorld, scale, Boolean(options));
       const encoder = device.createCommandEncoder({ label: `Canyon eye ${index}` });
       const result = scene.renderFrame(encoder, camera, width, height, dt, false, settings, post,
         colorView, time, null, false);
+      if (antialiasInput && smoothedView) antialias?.draw(encoder, antialiasInput, smoothedView);
       const currentDepth = scene.getDepthView();
       if (!currentDepth) throw new Error('Canyon has no depth target after rendering.');
       if (currentDepth !== depthView) {
         depthView = currentDepth;
         input = device.createBindGroup({
           layout: copy.getBindGroupLayout(0),
-          entries: [{ binding: 0, resource: colorView }, { binding: 1, resource: depthView }, { binding: 2, resource: sampler }],
+          entries: [{ binding: 0, resource: smoothedView ?? colorView }, { binding: 1, resource: depthView }, { binding: 2, resource: sampler }],
         });
       }
       const pass = encoder.beginRenderPass({
@@ -184,6 +233,8 @@ export async function createCanyonRenderer(
       pass.setViewport(viewport.x, viewport.y, viewport.width, viewport.height, 0, 1);
       pass.setBindGroup(0, input);
       pass.draw(3);
+      if (guideLines.length) guides?.draw(pass, guideLines, view.projectionMatrix, view.transform.inverse.matrix,
+        viewport.width, viewport.height);
       pass.end();
       // Each eye submits ahead of the next eye's queue writes to the shared uniforms.
       device.queue.submit([encoder.finish()]);
@@ -191,6 +242,8 @@ export async function createCanyonRenderer(
     },
     destroy() {
       source?.destroy();
+      smoothed?.destroy();
+      guides?.destroy();
       post.destroy();
       scene.destroy();
     },
