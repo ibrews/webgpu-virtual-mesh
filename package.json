@@ -25,6 +25,7 @@
   },
   "devDependencies": {
     "@webgpu/types": "^0.1.60",
+    "iwer": "^2.10.0",
     "playwright-core": "^1.52.0",
     "pngjs": "^7.0.0",
     "typescript": "^5.8.2",
